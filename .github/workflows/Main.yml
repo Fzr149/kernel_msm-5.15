@@ -26,6 +26,11 @@ on:
         description: "AnyKernel3 branch (leave empty = default branch)"
         required: false
         type: string
+      ksu_tag:
+        description: "KernelSU Next tag built into the kernel (empty = no KSU)"
+        required: false
+        default: v3.4.2
+        type: string
 
 jobs:
   build:
@@ -79,12 +84,34 @@ jobs:
           git clone --depth=1 ${KERNEL_BRANCH:+-b "$KERNEL_BRANCH"} "$KERNEL_REPO" kernel
           git -C kernel log -1 --oneline
 
+      - name: Add KernelSU Next
+        if: ${{ inputs.ksu_tag != '' }}
+        working-directory: kernel
+        env:
+          KSU_TAG: ${{ inputs.ksu_tag }}
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s "$KSU_TAG"
+          test "$(git -C KernelSU-Next describe --tags --exact-match)" = "$KSU_TAG"
+          test -L drivers/kernelsu
+          if grep -A2 'fsnotify_alloc_group(' include/linux/fsnotify_backend.h | grep -q 'int flags'; then
+            sed -i 's/fsnotify_alloc_group(&ksu_ops);/fsnotify_alloc_group(\&ksu_ops, 0);/' KernelSU-Next/kernel/manager/pkg_observer.c
+          fi
+
       - name: Generate config
         working-directory: kernel
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
         run: |
           make O=out "$DEFCONFIG"
+
+      - name: Enable KernelSU Next
+        if: ${{ inputs.ksu_tag != '' }}
+        working-directory: kernel
+        run: |
+          scripts/config --file out/.config -e KPROBES -e EXT4_FS -e KSU
+          make O=out olddefconfig
+          grep -x "CONFIG_KPROBES=y" out/.config
+          grep -x "CONFIG_KSU=y" out/.config
 
       - name: THIN LTO
         working-directory: kernel
@@ -97,6 +124,11 @@ jobs:
         working-directory: kernel
         run: |
           make -j"$(nproc --all)" O=out Image 2>&1 | tee ../build.log
+
+      - name: Check KernelSU Next
+        if: ${{ inputs.ksu_tag != '' }}
+        run: |
+          grep -E "KernelSU-Next (version|tag)" build.log
 
       - name: Check output
         run: |
@@ -127,4 +159,4 @@ jobs:
         with:
           name: build-log
           path: build.log
-          if-no-files-found: ignore        
+          if-no-files-found: ignore
