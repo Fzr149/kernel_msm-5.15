@@ -65,6 +65,14 @@ jobs:
             cpio lz4 zstd xz-utils zip unzip git python3 dwarves \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
+      - name: Fix pahole for 5.15 BTF
+        run: |
+          mkdir -p "$HOME/bin"
+          printf '#!/bin/sh\nexec /usr/bin/pahole --skip_encoding_btf_enum64 "$@"\n' > "$HOME/bin/pahole"
+          chmod +x "$HOME/bin/pahole"
+          "$HOME/bin/pahole" --version
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
       - name: Setup AOSP clang r450784e
         run: |
           mkdir -p "$HOME/clang"
