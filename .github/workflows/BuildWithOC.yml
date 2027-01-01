@@ -1,4 +1,4 @@
-name: Build Kernel 5.15 OC
+name: Build Kernel 5.15
 
 on:
   workflow_dispatch:
@@ -113,6 +113,40 @@ jobs:
             sed -i 's/fsnotify_alloc_group(&ksu_ops);/fsnotify_alloc_group(\&ksu_ops, 0);/' KernelSU-Next/kernel/manager/pkg_observer.c
           fi
 
+      - name: GPU OC thermal fix
+        run: |
+          python3 - kernel <<'EOF'
+          import sys
+          d = sys.argv[1] + '/drivers/thermal/'
+          def sub(f, old, new):
+              s = open(d+f).read()
+              assert s.count(old) == 1, (f, old)
+              open(d+f, 'w').write(s.replace(old, new))
+          sub('thermal_core.h', '#endif /* __THERMAL_CORE_H__ */',
+              'bool gpu_oc_skip_cdev(const char *type);\n\n#endif /* __THERMAL_CORE_H__ */')
+          sub('thermal_helpers.c', 'void __thermal_cdev_update(struct thermal_cooling_device *cdev)\n',
+          '''/* GPU OC: skip GPU and CX/MX rail cooling while the OC module sets this */
+          static bool gpu_oc_nothrottle;
+          module_param(gpu_oc_nothrottle, bool, 0644);
+
+          bool gpu_oc_skip_cdev(const char *type)
+          {
+          	return READ_ONCE(gpu_oc_nothrottle) &&
+          	       (!strcmp(type, "gpu") || !strncmp(type, "devfreq-5900000", 15) ||
+          		!strncmp(type, "cxip", 4) || !strncmp(type, "cx-cdev-lvl", 11) ||
+          		!strncmp(type, "mx-cdev-lvl", 11));
+          }
+
+          void __thermal_cdev_update(struct thermal_cooling_device *cdev)
+          ''')
+          sub('thermal_helpers.c', '\tthermal_cdev_set_cur_state(cdev, target);\n',
+              '\tif (gpu_oc_skip_cdev(cdev->type))\n\t\ttarget = 0;\n\n\tthermal_cdev_set_cur_state(cdev, target);\n')
+          sub('thermal_helpers.c', '#include "thermal_core.h"', '#include <linux/moduleparam.h>\n\n#include "thermal_core.h"')
+          sub('thermal_sysfs.c', '\tresult = cdev->ops->set_cur_state(cdev, state);\n',
+              '\tif (gpu_oc_skip_cdev(cdev->type))\n\t\tstate = 0;\n\n\tresult = cdev->ops->set_cur_state(cdev, state);\n')
+          print('patched', sys.argv[1])
+          EOF
+
       - name: Generate config
         working-directory: kernel
         env:
@@ -151,219 +185,6 @@ jobs:
           ls -lh kernel/out/arch/arm64/boot/Image
           mkdir result
           cp kernel/out/arch/arm64/boot/Image result/
-
-      - name: GPU OC module
-        run: |
-          mkdir -p gpu_oc ksu/webroot
-          # CLO clock headers (LTS branches lack them)
-          for h in clk-regmap.h clk-rcg.h vdd-class.h; do
-            curl -fsSL --retry 3 -o gpu_oc/$h https://raw.githubusercontent.com/Fzr149/kernel-5.15/oplus-clo/drivers/clk/qcom/$h
-          done
-          cat > gpu_oc/gpu_oc.c <<'EOF'
-          // SPDX-License-Identifier: GPL-2.0
-          /* GPU-only OC/UV, Adreno 610 khaje. Derived from TanCatTUwU tapas_tune.c (GPL-2.0) */
-          #include <linux/module.h>
-          #include <linux/kernel.h>
-          #include <linux/init.h>
-          #include <linux/io.h>
-          #include <linux/clk.h>
-          #include <linux/clk-provider.h>
-          #include <linux/device.h>
-          #include <linux/platform_device.h>
-          #include <linux/devfreq.h>
-          #include <linux/pm_opp.h>
-          #include <linux/pm_qos.h>
-          #include <linux/regulator/consumer.h>
-          #include "clk-rcg.h"
-          #include <linux/mutex.h>
-          #include <linux/kobject.h>
-
-          #define STOCK 1260000000U
-          #define FMAX  1500000000U
-          /* offsets into kgsl_device of the stock msm_kgsl.ko */
-          #define PWR0_HZ   (*(u32 *)(kd + 0x580))
-          #define PWR0_LVL  (*(u32 *)(kd + 0x598))
-          #define PWR1_LVL  (*(u32 *)(kd + 0x5b4))
-          #define THERM_LVL (*(u32 *)(kd + 0x748))
-          #define QOS_REQ   ((struct dev_pm_qos_request *)(kd + 0x8b8))
-          #define KMUTEX    ((struct mutex *)(kd + 0x9c0))
-          #define DEVFREQ   (*(struct devfreq **)(kd + 0xb10))
-
-          static unsigned int freq = STOCK, corner = 464;
-          static DEFINE_MUTEX(oc_lock);
-          static struct device *gdev;
-          static u8 *kd;
-          static struct devfreq *df;
-          static struct clk_rcg2 *rcg;
-          static struct freq_tbl oc[16];
-          static const struct freq_tbl *orig;
-          static unsigned long rm7, rm8, min_hz;
-          static u32 lvl1;
-
-          static void range(unsigned long lo, unsigned long hi)
-          {
-          	mutex_lock(&df->lock);
-          	df->scaling_min_freq = lo;
-          	df->scaling_max_freq = hi;
-          	mutex_unlock(&df->lock);
-          	if (dev_pm_qos_request_active(&df->user_max_freq_req))
-          		dev_pm_qos_update_request(&df->user_max_freq_req, hi / 1000);
-          	if (dev_pm_qos_request_active(QOS_REQ))
-          		dev_pm_qos_update_request(QOS_REQ, hi / 1000);
-          	if (dev_pm_qos_request_active(&df->user_min_freq_req))
-          		dev_pm_qos_update_request(&df->user_min_freq_req, lo / 1000);
-          	mutex_lock(&df->lock);
-          	update_devfreq(df);
-          	mutex_unlock(&df->lock);
-          }
-
-          static void apply(void)
-          {
-          	unsigned long *rm = rcg->clkr.vdd_data.rate_max;
-          	struct dev_pm_opp *opp;
-          	int i, n = 0, last = 0;
-
-          	range(min_hz, min_hz);	/* park at min so PLL and corner get reprogrammed */
-
-          	while (orig[last + 1].freq)
-          		last++;
-          	for (i = 0; i < last && orig[i].freq < freq && n < ARRAY_SIZE(oc) - 2; i++)
-          		oc[n++] = orig[i];
-          	oc[n] = orig[last];
-          	oc[n].freq = freq;
-          	oc[n + 1].freq = 0;
-          	rcg->freq_tbl = oc;
-
-          	rm[7] = corner <= 384 ? STOCK : rm7;	/* TURBO */
-          	rm[8] = corner <= 416 ? STOCK : rm8;	/* TURBO_NO_CPR */
-          	rm[9] = freq;				/* SUPER_TURBO */
-
-          	opp = dev_pm_opp_find_freq_exact(gdev, freq, true);
-          	if (IS_ERR(opp))
-          		dev_pm_opp_add(gdev, freq, 0);
-          	else
-          		dev_pm_opp_put(opp);
-
-          	mutex_lock(KMUTEX);
-          	PWR0_HZ = freq;
-          	PWR0_LVL = freq > STOCK ? 464 : corner;
-          	PWR1_LVL = corner <= 384 ? 384 : lvl1;
-          	df->profile->freq_table[0] = freq;
-          	THERM_LVL = 0;
-          	mutex_unlock(KMUTEX);
-
-          	range(min_hz, freq);
-          }
-
-          static int set_val(const char *s, unsigned int *dst, bool is_freq)
-          {
-          	unsigned int v;
-
-          	if (kstrtouint(s, 0, &v))
-          		return -EINVAL;
-          	if (is_freq ? (v < STOCK || v > FMAX) : (v != 384 && v != 416 && v != 464))
-          		return -EINVAL;
-          	mutex_lock(&oc_lock);
-          	*dst = v;
-          	if (rcg)
-          		apply();
-          	mutex_unlock(&oc_lock);
-          	return 0;
-          }
-          static int set_freq(const char *s, const struct kernel_param *kp) { return set_val(s, &freq, true); }
-          static int set_corner(const char *s, const struct kernel_param *kp) { return set_val(s, &corner, false); }
-          static const struct kernel_param_ops freq_ops = { .set = set_freq, .get = param_get_uint };
-          static const struct kernel_param_ops corner_ops = { .set = set_corner, .get = param_get_uint };
-          module_param_cb(freq, &freq_ops, &freq, 0644);
-          module_param_cb(corner, &corner_ops, &corner, 0644);
-
-          static int __init gpu_oc_init(void)
-          {
-          	struct clk_rcg2 *r;
-          	struct clk *c;
-
-          	gdev = bus_find_device_by_name(&platform_bus_type, NULL, "5900000.qcom,kgsl-3d0");
-          	if (!gdev)
-          		return -ENODEV;
-          	kd = dev_get_drvdata(gdev);
-          	if (!kd || PWR0_HZ != STOCK)	/* refuse if layout or DT is not stock */
-          		goto bad;
-          	c = clk_get(gdev, "core_clk");
-          	if (IS_ERR(c))
-          		goto bad;
-          	r = container_of(clk_hw_get_parent(__clk_get_hw(c)), struct clk_rcg2, clkr.hw);
-          	clk_put(c);
-          	if (r->clkr.vdd_data.rate_max[9] != STOCK)
-          		goto bad;
-
-          	df = DEVFREQ;
-          	orig = r->freq_tbl;
-          	rm7 = r->clkr.vdd_data.rate_max[7];
-          	rm8 = r->clkr.vdd_data.rate_max[8];
-          	lvl1 = PWR1_LVL;
-          	min_hz = df->scaling_min_freq ?: 320000000;
-
-          	mutex_lock(&oc_lock);
-          	rcg = r;
-          	if (freq != STOCK || corner != 464)
-          		apply();
-          	mutex_unlock(&oc_lock);
-          	return 0;
-          bad:
-          	put_device(gdev);
-          	return -EINVAL;
-          }
-          module_init(gpu_oc_init);	/* no exit: reboot to revert */
-          MODULE_LICENSE("GPL v2");
-          EOF
-          cat > gpu_oc/Makefile <<'EOF'
-          ccflags-y := -I$(srctree)/drivers/clk/qcom
-          obj-m += gpu_oc.o
-          EOF
-          cat > ksu/module.prop <<'EOF'
-          id=gpu_oc
-          name=GPU OC (topaz)
-          version=v1.0
-          versionCode=100
-          author=fzr (based on TanCatTUwU)
-          description=Adreno 610 freq + voltage corner only
-          EOF
-          cat > ksu/config.conf <<'EOF'
-          FREQ=1260000000
-          CORNER=464
-          EOF
-          cat > ksu/service.sh <<'EOF'
-          #!/system/bin/sh
-          M=${0%/*}
-          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done
-          sleep 15
-          # last OC boot died before 60s: back to stock
-          [ -f $M/.try ] && printf 'FREQ=1260000000\nCORNER=464\n' > $M/config.conf
-          . $M/config.conf
-          touch $M/.try; sync
-          insmod $M/gpu_oc.ko freq=$FREQ corner=$CORNER
-          sleep 60; rm -f $M/.try
-          EOF
-          cat > ksu/webroot/index.html <<'EOF'
-          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-          <style>body{font:16px sans-serif;margin:16px;background:#111;color:#eee}select,button{width:100%;padding:12px;margin:6px 0 14px;font-size:16px}</style>
-          <h3>GPU OC</h3>
-          Freq<select id="f"></select>
-          Volt corner (undervolt, hanya efek di 1260 ke bawah; OC selalu 464)<select id="c"><option>464<option>416<option>384</select>
-          <button onclick="go()">Apply</button><pre id="s"></pre>
-          <script>
-          const M='/data/adb/modules/gpu_oc',P='/sys/module/gpu_oc/parameters';
-          for(const m of [1260,1305.6,1324.8,1344,1382.4,1401.6,1440,1478.4,1497.6])f.add(new Option(m+' MHz',Math.round(m*1e6)));
-          function show(){s.textContent=ksu.exec(`echo "set: $(cat ${P}/freq) / $(cat ${P}/corner)"; echo "max: $(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk)"`)}
-          function go(){ksu.exec(`echo ${c.value} > ${P}/corner; echo ${f.value} > ${P}/freq && printf 'FREQ=${f.value}\\nCORNER=${c.value}\\n' > ${M}/config.conf`);show()}
-          f.value=ksu.exec(`cat ${P}/freq`).trim()||f.value;c.value=ksu.exec(`cat ${P}/corner`).trim()||c.value;show();
-          </script>
-          EOF
-          touch ksu/skip_mount
-          make -C kernel -j"$(nproc --all)" O=out modules
-          make -C kernel -j"$(nproc --all)" O=out M="$PWD/gpu_oc" modules
-          cp gpu_oc/gpu_oc.ko ksu/
-          (cd ksu && zip -r9 "$GITHUB_WORKSPACE/result/gpu_oc-ksu.zip" .)
 
       - name: Package AnyKernel3 zip
         if: ${{ inputs.anykernel_repo != '' }}
